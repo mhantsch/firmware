@@ -92,6 +92,25 @@ static bool expectStatus(const char *text) {
     return true;
 }
 
+// TEST_CALL stores a bool (*)(void) pointer, so each check gets a zero-argument
+// wrapper that bakes in the expected values.
+static bool check_interpolated_chain(void) {
+    return expectVar("z", ExpectType_String, 0, false,
+        "the final result is another string containing a string and nothing else.");
+}
+
+static bool check_escapes_and_nested_ref(void) {
+    return expectVar("e", ExpectType_String, 0, false, "A\"B q C\nD");
+}
+
+static bool check_setstatus_interpolated(void) {
+    return expectStatus("[status]\n");
+}
+
+static bool check_unset_arithmetic_is_none(void) {
+    return expectVar("n", ExpectType_None, 0, false, NULL);
+}
+
 // The setVar x/y/z chain from the migration doc. setVar does NOT eagerly interpolate;
 // the value is interpolated when read. Reading z back through the string reader must
 // yield the fully expanded chain. `write $z` is included only as a smoke test that the
@@ -107,8 +126,7 @@ static const test_action_t test_interpolated_chain[] = {
     TEST_DELAY__(60),
     TEST_RELEASE__U("u"),
     TEST_DELAY__(60),
-    TEST_CALL(expectVar("z", ExpectType_String, 0, false,
-        "the final result is another string containing a string and nothing else.")),
+    TEST_CALL(check_interpolated_chain),
     TEST_END()
 };
 
@@ -124,7 +142,7 @@ static const test_action_t test_escapes_and_nested_ref[] = {
     TEST_DELAY__(60),
     TEST_RELEASE__U("u"),
     TEST_DELAY__(60),
-    TEST_CALL(expectVar("e", ExpectType_String, 0, false, "A\"B q C\nD")),
+    TEST_CALL(check_escapes_and_nested_ref),
     TEST_END()
 };
 
@@ -143,7 +161,7 @@ static const test_action_t test_setstatus_interpolated[] = {
     TEST_RELEASE__U("u"),
     TEST_DELAY__(60),
     // setStatus appends '\n', so the buffer is "[status]\n".
-    TEST_CALL(expectStatus("[status]\n")),
+    TEST_CALL(check_setstatus_interpolated),
     TEST_END()
 };
 
@@ -160,7 +178,7 @@ static const test_action_t test_string_eq_expands_both_sides[] = {
     TEST_DELAY__(60),
     // The comparison is true, so tapKey u fires: the pressed key is re-emitted.
     TEST_EXPECT__________("u"),
-    TEST_EXPECT_________(""),
+    TEST_EXPECT__________(""),
     TEST_RELEASE__U("u"),
     TEST_DELAY__(60),
     TEST_END()
@@ -190,7 +208,7 @@ static const test_action_t test_unset_arithmetic_is_none[] = {
     TEST_DELAY__(60),
     TEST_RELEASE__U("u"),
     TEST_DELAY__(60),
-    TEST_CALL(expectVar("n", ExpectType_None, 0, false, NULL)),
+    TEST_CALL(check_unset_arithmetic_is_none),
     TEST_END()
 };
 
