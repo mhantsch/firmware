@@ -2,6 +2,7 @@
 #include "test_suite/test_suite.h"
 #include "macros/core.h"
 #include "macros/vars.h"
+#include "macros/string_reader.h"
 #include "macros/status_buffer.h"
 #include "wormhole.h"
 #include <string.h>
@@ -170,6 +171,113 @@ static const test_action_t test_setstatus_interpolated[] = {
 // current equality path compares raw source text (the tap does NOT fire);
 // that module documents the pre-migration behavior.
 
+// Drives the NEW StrRead path directly over a string variable's raw source
+// segment. Every other test in this module reaches the reader indirectly
+// through Macros_SerializeVar, which still uses the old Macros_* family until
+// Phase 2 - so without this test nothing exercises the new path at all, and a
+// wrong implementation passes CI silently (which is exactly what happened to
+// the first streaming-cursor attempt). The expected text is the same value the
+// old-path tests assert, so the two paths are held to one expectation.
+static bool checkStrReadVar(const char *name, const char *expected) {
+    const macro_variable_t *var = findVariable(name);
+    if (var == NULL) {
+        LOG_FAILURE("[TEST] FAIL: variable '%s' not found\n", name);
+        return false;
+    }
+    if (var->type != MacroVariableType_String) {
+        LOG_FAILURE("[TEST] FAIL: variable '%s' is not a string\n", name);
+        return false;
+    }
+
+    // Context over the variable's segment; the reader resolves the segment the
+    // same way StrRead_ConsumeValueString does.
+    string_segment_t segment = StringRefToSegment(var->asStringRef);
+    if (segment.start >= segment.end) {
+        LOG_FAILURE("[TEST] FAIL: variable '%s' has an empty segment\n", name);
+        return false;
+    }
+    parser_context_t segCtx = {
+        .macroState = NULL,
+        .begin = segment.start,
+        .at = segment.start,
+        .end = segment.end,
+        .nestingLevel = 0,
+        .nestingBound = 0,
+    };
+    string_reader_context_t reader;
+    StrRead_InitContext(&segCtx, &reader, StrReadMode_Literal);
+
+    char buffer[128];
+    uint16_t bufferIndex = 0;
+    char c;
+    while (bufferIndex < sizeof(buffer) - 1 && (c = StrRead_ConsumeCharOfString(&segCtx, &reader)) != '\0') {
+        buffer[bufferIndex++] = c;
+    }
+    buffer[bufferIndex] = '\0';
+
+    if (strcmp(buffer, expected) != 0) {
+        LOG_FAILURE("[TEST] FAIL: StrRead of '%s' = '%s', expected '%s'\n", name, buffer, expected);
+        return false;
+    }
+    return true;
+}
+
+static bool check_strread_interpolated_chain(void) {
+    return checkStrReadVar("z",
+        "the final result is another string containing a string and nothing else.");
+}
+
+static bool check_strread_escapes_and_nested_ref(void) {
+    return checkStrReadVar("e", "A\"B q C\nD");
+}
+
+// A variable holding a bare $ref must expand to the referenced value, with no
+// quotes and no raw '$x' left over. This is the case the first streaming-cursor
+// attempt got wrong: it emitted the raw source characters verbatim.
+static bool check_strread_bare_ref(void) {
+    return checkStrReadVar("a", "ABC");
+}
+
+static const test_action_t test_strread_interpolated_chain[] = {
+    TEST_SET_MACRO("u",
+        "setVar x \"a string\"\n"
+        "setVar y \"another string containing $x\"\n"
+        "setVar z \"the final result is $y and nothing else.\"\n"
+    ),
+    TEST_PRESS______("u"),
+    TEST_DELAY__(60),
+    TEST_RELEASE__U("u"),
+    TEST_DELAY__(60),
+    TEST_CALL(check_strread_interpolated_chain),
+    TEST_END()
+};
+
+static const test_action_t test_strread_escapes_and_nested_ref[] = {
+    TEST_SET_MACRO("u",
+        "setVar x \"q\"\n"
+        "setVar e \"A\\\"B $x C\\nD\"\n"
+    ),
+    TEST_PRESS______("u"),
+    TEST_DELAY__(60),
+    TEST_RELEASE__U("u"),
+    TEST_DELAY__(60),
+    TEST_CALL(check_strread_escapes_and_nested_ref),
+    TEST_END()
+};
+
+static const test_action_t test_strread_bare_ref[] = {
+    TEST_SET_MACRO("u",
+        "setVar x \"ABC\"\n"
+        "setVar a \"$x\"\n"
+    ),
+    TEST_PRESS______("u"),
+    TEST_DELAY__(60),
+    TEST_RELEASE__U("u"),
+    TEST_DELAY__(60),
+    TEST_CALL(check_strread_bare_ref),
+    TEST_END()
+};
+
 // Negative control: unequal strings must not fire the tapKey.
 static const test_action_t test_string_eq_negative_control[] = {
     TEST_SET_MACRO("u",
@@ -203,6 +311,9 @@ static const test_t interpolation_tests[] = {
     { .name = "escapes_and_nested_ref", .actions = test_escapes_and_nested_ref },
     { .name = "setstatus_interpolated", .actions = test_setstatus_interpolated },
     { .name = "string_eq_negative_control", .actions = test_string_eq_negative_control },
+    { .name = "strread_interpolated_chain", .actions = test_strread_interpolated_chain },
+    { .name = "strread_escapes_and_nested_ref", .actions = test_strread_escapes_and_nested_ref },
+    { .name = "strread_bare_ref", .actions = test_strread_bare_ref },
     { .name = "unset_arithmetic_is_none", .actions = test_unset_arithmetic_is_none },
 };
 

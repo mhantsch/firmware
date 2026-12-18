@@ -476,10 +476,35 @@ catch `$a -> $b -> $a` variable cycles: expansion copies the parser context
 with equal `nestingLevel`/`nestingBound` and never pushes, and
 `consumeVariable` returns the stored variable as-is. Cycles were already an
 unbounded-recursion hazard in the old path (`consumeExpressionCharOfString`
-re-parses the raw source, re-expanding `$` forever); the streaming cursor
-inherits the same hazard. Cycle protection (e.g. an expansion-depth counter
-or a per-read "currently expanding" mark) is deferred to phase 3 (`:template`),
-where the context lifecycle is reworked anyway.
+re-parses the raw source, re-expanding `$` forever); the new path inherits the
+same hazard. Cycle protection (e.g. an expansion-depth counter or a per-read
+"currently expanding" mark) is deferred to phase 3 (`:template`), where the
+context lifecycle is reworked anyway.
+
+**Correction: the first attempt at the streaming cursor was wrong, and the
+reason matters for phase 2.** A string variable's `asStringRef` points at its
+*raw source span*, quotes and escape backslashes included
+(`consumeStringLiteral` stores the span verbatim; `setVar` copies the
+reference). So a variable's value is "this segment read through the ordinary
+string reader", not "this segment with `\` and `$` special-cased". The first
+attempt hand-rolled a character walker over the segment; it never skipped the
+enclosing quotes and had no notion of quote type, so quotes and backslashes
+would have leaked into the output. The fix is to reuse
+`StrRead_ConsumeCharOfString` over the variable's segment
+(`StrRead_ConsumeValueString`), which already implements quotes, escapes,
+literal concatenation and `$` re-entry.
+
+**Lesson for phase 2:** the string reader already contains the state machine
+these call sites need. Migrating a call site should mean pointing a
+`string_reader_context_t` at the right segment, not writing a new reader.
+
+**Test-coverage lesson:** the wrong implementation passed CI, because nothing
+in the suite reached the new path — every existing assertion goes through
+`Macros_SerializeVar`, which still used the old family. Phase 2 call-site
+migration must be accompanied by a test that drives the path being changed,
+or CI proves nothing. `test_string_interpolation.c` now includes
+`strread_*` tests that call `StrRead_ConsumeCharOfString` over a variable's
+segment directly, sharing one expectation with the old-path tests.
 
 ### Phase 2 — Call-site migration, one site per commit
 

@@ -11,7 +11,6 @@
     #include "key_states.h"
     #include "str_utils.h"
     #include "macros/typedefs.h"
-    #include "macros/vars.h"
 
 // Macros:
 
@@ -32,20 +31,16 @@ typedef enum {
     StringType_Verbatim,
 } string_type_t;
 
+// Position of a reader within the text it is reading. One of these is a
+// complete, independently-advancing reader: a caller that wants to read two
+// texts (e.g. compare two strings) simply holds two of them. The caller owns
+// the object and decides its lifetime; nothing here refers back to it.
 typedef struct {
     const char* at;
     uint16_t stringOffset;
     uint16_t index;
     uint16_t subIndex;
     string_type_t stringType;
-
-    // Streaming cursor state for reading a string variable's interpolated text
-    // (StrRead_ConsumeVariableString). The cursor points into the variable's
-    // raw source segment and advances one output character at a time; nested
-    // $-references are expanded by re-entering the parser at the '$'.
-    // valid flags whether the cursor is currently active.
-    bool cursorValid;
-    parser_context_t cursorCtx;
 } string_reader_context_t;
 
 // Variables:
@@ -59,13 +54,6 @@ typedef struct {
 
     void StrRead_InitContext(parser_context_t* ctx, string_reader_context_t* stringCtx, string_reader_mode_t mode);
     char StrRead_ConsumeCharOfString(parser_context_t* ctx, string_reader_context_t* stringCtx);
-
-    // Streaming cursor over a string variable's fully interpolated text.
-    // Each call returns the next output character; nested $-references are
-    // expanded by re-entering the parser at the '$'. Returns '\0' at the end
-    // of the variable's text and invalidates the cursor (the next call
-    // returns '\0' again). One cursor per string_reader_context_t.
-    char StrRead_ConsumeVariableString(parser_context_t* ctx, string_reader_context_t* stringCtx, const macro_variable_t* variable);
 
 #endif
 
