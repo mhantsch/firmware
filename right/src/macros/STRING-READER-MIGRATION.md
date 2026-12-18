@@ -445,24 +445,41 @@ pass via `Macros_ConsumeCharOfString`), so phase 1 has a fixed target:
 ### Phase 1 — Streaming cursor in the StrRead path
 
 Replace `StrRead_consumeExpressionCharOfString`'s O(1) direct indexing with a
-streaming cursor that re-enters the parser at `$` (recursion via the existing
-context stack). Because the old family still exists in this phase, add a
-temporary **dual-run cross-check**: run both paths over the same inputs and
-diff the output — the old path is the reference semantics for everything
-except the accepted `:any` gap.
+streaming cursor that re-enters the parser at `$` (recursion via copied
+parser contexts, the same pattern as the `$` case in
+`StrRead_ConsumeCharInString`).
 
 Quirk fixes are done **in the new path only** (the old path is deleted
 eventually, so it is not worth fixing):
 
 - Quirks 1+2 (reset semantics) disappear automatically — the streaming cursor
-  replaces the O(1) indexing that caused them.
+  replaces the O(1) indexing that caused them: the cursor returns `'\0'` at
+  the end of the variable's text and is invalidated (no index wrap-around).
 - `consumeExpressionCharOfInt` / `consumeExpressionCharOfFloat`: fix the
   `buffer[*idx + 1]` one-past-end read and the negative-float sign in the
   new path's usage; leave the old path's copies untouched.
 
 Separate small commit for the int/float fixes (bug fixes, not migration
-work). Exit criterion: streaming cursor passes the phase-0 baseline and the
-dual-run diff on all test inputs.
+work). Exit criterion: streaming cursor passes the phase-0 baseline tests.
+
+**Dual-run cross-check dropped during implementation.** The old path's
+`consumeExpressionChar` is a static function with an index-based signature,
+and the two paths are only reachable at different call sites (display.c uses
+the new path; everything else uses the old one), so a same-input diff harness
+would have required invasive plumbing into the old path for little value.
+The phase-0 baseline tests plus the full existing suite (which exercises the
+old path extensively via `Macros_SerializeVar` comparisons, conditions, and
+`setStatus`) cover the same ground.
+
+**Correction to the cycle-safety claim above.** The context stack does NOT
+catch `$a -> $b -> $a` variable cycles: expansion copies the parser context
+with equal `nestingLevel`/`nestingBound` and never pushes, and
+`consumeVariable` returns the stored variable as-is. Cycles were already an
+unbounded-recursion hazard in the old path (`consumeExpressionCharOfString`
+re-parses the raw source, re-expanding `$` forever); the streaming cursor
+inherits the same hazard. Cycle protection (e.g. an expansion-depth counter
+or a per-read "currently expanding" mark) is deferred to phase 3 (`:template`),
+where the context lifecycle is reworked anyway.
 
 ### Phase 2 — Call-site migration, one site per commit
 

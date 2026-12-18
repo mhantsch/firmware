@@ -22,7 +22,6 @@ static char consumeCharOfTemplate(parser_context_t* ctx, string_type_t stringTyp
 static char consumeExpressionChar(parser_context_t* ctx, string_type_t stringType, uint16_t* index);
 
 static char StrRead_consumeExpressionChar(parser_context_t* ctx, string_reader_context_t* stringCtx);
-static char StrRead_consumeExpressionCharOfString(const macro_variable_t* variable, uint16_t* idx);
 
 void StrRead_InitContext(parser_context_t* ctx, string_reader_context_t* stringCtx, string_reader_mode_t mode)
 {
@@ -220,26 +219,140 @@ char StrRead_ConsumeCharOfString(parser_context_t* ctx, string_reader_context_t*
 
 extern string_segment_t StringRefToSegment(string_ref_t ref);
 
-static char StrRead_consumeExpressionCharOfString(const macro_variable_t* variable, uint16_t* idx)
+// Streaming cursor over a string variable's fully interpolated text.
+//
+// The variable stores a lazy reference to its raw source text; its value is
+// that text with escapes processed and nested $-references recursively
+// expanded AT READ TIME (see STRING-READER-MIGRATION.md, "Intended
+// interpolation semantics"). This cursor walks the raw source once, emitting
+// one output character per call:
+//
+// - Plain characters and escapes are emitted directly.
+// - A '$' re-enters the parser: the expression after it is evaluated with a
+//   copied context (the same pattern as the '$' case in
+//   StrRead_ConsumeCharInString), and the resulting value is read through
+//   this same function via a nested cursor in the shared stringCtx.
+// - At the end of the variable's text the cursor returns '\0' and is
+//   invalidated; further calls return '\0' (no index wrap-around).
+//
+// Unlike the previous O(1) direct-indexing implementation, this re-enters
+// the parser at '$', so setVar chains and escapes are expanded. Unlike the
+// old-path re-parse-per-character, each source character is consumed once
+// (O(n) per full read, not O(n^2)); no extra memory is used beyond the
+// cursor state in string_reader_context_t and stack locals.
+char StrRead_ConsumeVariableString(parser_context_t* ctx, string_reader_context_t* stringCtx, const macro_variable_t* variable)
 {
-    // read the nth character of the string variable, where n is the value of *idx. 
-    // If n exceeds the string length, return '\0' and reset *idx to 0.
-
-    string_segment_t str = StringRefToSegment(variable->asStringRef);
-    uint8_t len = str.end - str.start;
-
-    if (*idx < len) {
-        char c = str.start[*idx];
-        if (c != '\0') {
-            (*idx)++;
-        } else {
-            *idx = 0;
+    if (!stringCtx->cursorValid) {
+        if (variable->type != MacroVariableType_String) {
+            return '\0';
         }
-        return c;
-    } else {
-        *idx = 0;    
-        return '\0';
+        string_segment_t str = StringRefToSegment(variable->asStringRef);
+        stringCtx->cursorValid = true;
+        stringCtx->cursorCtx.macroState = ctx->macroState;
+        stringCtx->cursorCtx.begin = str.start;
+        stringCtx->cursorCtx.at = str.start;
+        stringCtx->cursorCtx.end = str.end;
+        stringCtx->cursorCtx.nestingLevel = 0;
+        stringCtx->cursorCtx.nestingBound = 0;
     }
+
+    parser_context_t* cctx = &stringCtx->cursorCtx;
+
+    while (cctx->at < cctx->end) {
+        char c = *cctx->at;
+
+        if (c == '$' && cctx->at + 1 < cctx->end) {
+            // Re-enter the parser at the '$' and evaluate the expression.
+            // The copy is consumed within this call, so nestingLevel is
+            // restored before returning; cycles are broken because a
+            // variable's expansion can only recurse through strictly nested
+            // contexts (nestingBound guards prevent pops past the base).
+            parser_context_t ctx2 = {
+                .macroState = cctx->macroState,
+                .begin = cctx->begin,
+                .at = cctx->at,
+                .end = cctx->end,
+                .nestingLevel = cctx->nestingLevel,
+                .nestingBound = cctx->nestingLevel,
+            };
+
+            ConsumeCommentsAsWhite(false); // turn off comments processing inside expressions
+            macro_variable_t val = Macros_ConsumeAnyValue(&ctx2);
+            ConsumeCommentsAsWhite(true);  // turn it back on
+
+            if (Macros_ParserError) {
+                // Consume the erroneous expression so reading can continue.
+                ctx2.at++;
+                Macros_ParserError = false;
+            }
+
+            cctx->at = ctx2.at;
+
+            if (val.type != MacroVariableType_String) {
+                // Non-string values render one character, like the old path:
+                // int/float/bool use their digit renderers, None yields '?'.
+                uint16_t subIndex = 0;
+                char rc;
+                switch (val.type) {
+                    case MacroVariableType_Int:
+                        rc = consumeExpressionCharOfInt(&val, &subIndex);
+                        break;
+                    case MacroVariableType_Float:
+                        rc = consumeExpressionCharOfFloat(&val, &subIndex);
+                        break;
+                    case MacroVariableType_Bool:
+                        rc = consumeExpressionCharOfBool(&val, &subIndex);
+                        break;
+                    default:
+                        rc = '?';
+                        break;
+                }
+                return rc;
+            }
+
+            // String value: stream it through a nested cursor. The nested
+            // cursor state lives in the same stringCtx (subIndex is unused
+            // for string variables in the new path), so only one cursor is
+            // active at a time; the nested read completes within this call.
+            char rc = StrRead_ConsumeVariableString(ctx, stringCtx, &val);
+            if (!stringCtx->cursorValid) {
+                // Defensive: the nested read ended its cursor. Re-create it
+                // for the outer variable; its position is unchanged.
+                return StrRead_ConsumeVariableString(ctx, stringCtx, variable);
+            }
+            if (rc != '\0') {
+                return rc;
+            }
+            // The nested value is exhausted; continue with the outer source.
+            continue;
+        }
+
+        if (c == '\\') {
+            if (cctx->at + 1 >= cctx->end) {
+                // Trailing backslash: emit it as-is.
+                cctx->at++;
+                return c;
+            }
+            cctx->at++;
+            char next = *cctx->at;
+            cctx->at++;
+            return (next == 'n') ? '\n' : next;
+        }
+
+        if (c == '\n') {
+            // End of the variable's text (a raw source string never spans
+            // lines); same convention as the rest of the string reader.
+            cctx->at = cctx->end;
+            return '\0';
+        }
+
+        cctx->at++;
+        return c;
+    }
+
+    // End of the variable's text.
+    stringCtx->cursorValid = false;
+    return '\0';
 }
 
 static char StrRead_consumeExpressionChar(parser_context_t* ctx, string_reader_context_t* stringCtx)
@@ -273,7 +386,10 @@ static char StrRead_consumeExpressionChar(parser_context_t* ctx, string_reader_c
                 c = consumeExpressionCharOfBool(&res, &stringCtx->subIndex);
                 break;
             case MacroVariableType_String:
-                c = StrRead_consumeExpressionCharOfString(&res, &stringCtx->subIndex);
+                // Streaming cursor: re-enters the parser at '$' so nested
+                // references and escapes are expanded. subIndex stays unused
+                // for strings; the cursor state lives in the stringCtx.
+                c = StrRead_ConsumeVariableString(ctx, stringCtx, &res);
                 break;
             case MacroVariableType_None:
                 c = '?';

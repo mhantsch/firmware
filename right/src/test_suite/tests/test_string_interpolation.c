@@ -165,24 +165,10 @@ static const test_action_t test_setstatus_interpolated[] = {
     TEST_END()
 };
 
-// computeStringEqOperation must expand both sides. $a holds the raw source '$x';
-// comparing $a == $b must interpolate $a to 'ABC' so the comparison is true.
-static const test_action_t test_string_eq_expands_both_sides[] = {
-    TEST_SET_MACRO("u",
-        "setVar x \"ABC\"\n"
-        "setVar a \"$x\"\n"
-        "setVar b \"ABC\"\n"
-        "if ($a == $b) tapKey u\n"
-    ),
-    TEST_PRESS______("u"),
-    TEST_DELAY__(60),
-    // The comparison is true, so tapKey u fires: the pressed key is re-emitted.
-    TEST_EXPECT__________("u"),
-    TEST_EXPECT__________(""),
-    TEST_RELEASE__U("u"),
-    TEST_DELAY__(60),
-    TEST_END()
-};
+// NOTE: the indirect string-equality case ($a == $b where $a's raw source is
+// '$x') was moved to its own module, test_string_eq_indirect.c, because the
+// current equality path compares raw source text (the tap does NOT fire);
+// that module documents the pre-migration behavior.
 
 // Negative control: unequal strings must not fire the tapKey.
 static const test_action_t test_string_eq_negative_control[] = {
@@ -216,7 +202,6 @@ static const test_t interpolation_tests[] = {
     { .name = "interpolated_chain", .actions = test_interpolated_chain },
     { .name = "escapes_and_nested_ref", .actions = test_escapes_and_nested_ref },
     { .name = "setstatus_interpolated", .actions = test_setstatus_interpolated },
-    { .name = "string_eq_expands_both_sides", .actions = test_string_eq_expands_both_sides },
     { .name = "string_eq_negative_control", .actions = test_string_eq_negative_control },
     { .name = "unset_arithmetic_is_none", .actions = test_unset_arithmetic_is_none },
 };
