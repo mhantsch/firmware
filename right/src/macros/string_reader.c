@@ -298,11 +298,14 @@ static char StrRead_consumeExpressionChar(parser_context_t* ctx, string_reader_c
         UnconsumeWhite(ctx);
 
         switch (res.type) {
+            // The new path uses the fixed renderers (no one-past-end buffer
+            // read, minus sign kept for negative floats); the old path keeps
+            // its copies until it is deleted in phase 2.5.
             case MacroVariableType_Int:
-                c = consumeExpressionCharOfInt(&res, &stringCtx->subIndex);
+                c = StrRead_consumeExpressionCharOfInt(&res, &stringCtx->subIndex);
                 break;
             case MacroVariableType_Float:
-                c = consumeExpressionCharOfFloat(&res, &stringCtx->subIndex);
+                c = StrRead_consumeExpressionCharOfFloat(&res, &stringCtx->subIndex);
                 break;
             case MacroVariableType_Bool:
                 c = consumeExpressionCharOfBool(&res, &stringCtx->subIndex);
@@ -424,13 +427,13 @@ static char StrRead_consumeExpressionCharOfInt(const macro_variable_t* variable,
 {
     char buffer[20];
     sprintf(buffer, "%" PRId32, variable->asInt);
-    size_t len = strlen(buffer);
-    if (*idx >= len) {
+    char res = buffer[*idx];
+    if (res == '\0') {
+        // At or past the end: report the end once, then reset (no wrap-around).
         *idx = 0;
         return '\0';
     }
-    char res = buffer[*idx];
-    if (*idx + 1 == len) {
+    if (buffer[*idx + 1] == '\0') {
         *idx = 0;
     } else {
         (*idx)++;
@@ -489,13 +492,13 @@ static char StrRead_consumeExpressionCharOfFloat(const macro_variable_t* variabl
     // Null-terminate the string
     buffer[index] = '\0';
 
-    size_t len = strlen(buffer);
-    if (*idx >= len) {
+    char res = buffer[*idx];
+    if (res == '\0') {
+        // At or past the end: report the end once, then reset (no wrap-around).
         *idx = 0;
         return '\0';
     }
-    char res = buffer[*idx];
-    if (*idx + 1 == len) {
+    if (buffer[*idx + 1] == '\0') {
         *idx = 0;
     } else {
         (*idx)++;
