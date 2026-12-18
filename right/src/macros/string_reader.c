@@ -22,7 +22,8 @@ static char consumeCharOfTemplate(parser_context_t* ctx, string_type_t stringTyp
 static char consumeExpressionChar(parser_context_t* ctx, string_type_t stringType, uint16_t* index);
 
 static char StrRead_consumeExpressionChar(parser_context_t* ctx, string_reader_context_t* stringCtx);
-static char StrRead_consumeExpressionCharOfString(const macro_variable_t* variable, uint16_t* idx);
+static char StrRead_consumeExpressionCharOfInt(const macro_variable_t* variable, uint16_t* idx);
+static char StrRead_consumeExpressionCharOfFloat(const macro_variable_t* variable, uint16_t* idx);
 
 void StrRead_InitContext(parser_context_t* ctx, string_reader_context_t* stringCtx, string_reader_mode_t mode)
 {
@@ -218,28 +219,62 @@ char StrRead_ConsumeCharOfString(parser_context_t* ctx, string_reader_context_t*
     }
 }
 
-extern string_segment_t StringRefToSegment(string_ref_t ref);
 
-static char StrRead_consumeExpressionCharOfString(const macro_variable_t* variable, uint16_t* idx)
+// Reads one character of a string variable's value, advancing *subIndex.
+//
+// A string variable stores a lazy reference to its raw source text: quotes and
+// escape backslashes included, because consumeStringLiteral stores the span
+// verbatim and setVar copies that reference. A variable's value is therefore
+// that text read through the ordinary string reader - quotes delimit it,
+// escapes are processed, and nested $-references are expanded by re-entering
+// the parser. That is exactly what StrRead_ConsumeCharOfString already does,
+// so this helper only points a reader at the variable's segment and reuses
+// the caller's subIndex as the position within the value.
+//
+// subIndex contract (same as the old path): it counts characters already
+// consumed from the value, and is reset to 0 when the value is exhausted, so
+// a caller looping until '\0' terminates rather than wrapping around.
+//
+// Complexity: the segment is re-read from its start and skipped ahead on each
+// call, i.e. O(n^2) for a full read. This matches the old path's behaviour and
+// keeps a single reader context per read; making it O(n) needs a persistent
+// nested reader (a second string_reader_context_t per active read). Deferred
+// until a call site needs it.
+static char StrRead_ConsumeValueString(parser_context_t* ctx, string_reader_context_t* stringCtx, const macro_variable_t* variable)
 {
-    // read the nth character of the string variable, where n is the value of *idx. 
-    // If n exceeds the string length, return '\0' and reset *idx to 0.
+    string_segment_t segment = StringRefToSegment(variable->asStringRef);
 
-    string_segment_t str = StringRefToSegment(variable->asStringRef);
-    uint8_t len = str.end - str.start;
-
-    if (*idx < len) {
-        char c = str.start[*idx];
-        if (c != '\0') {
-            (*idx)++;
-        } else {
-            *idx = 0;
-        }
-        return c;
-    } else {
-        *idx = 0;    
+    if (segment.start >= segment.end) {
+        // StrRead_ConsumeCharOfString inspects the first character before any
+        // bounds check, so an empty segment must not be handed to it.
+        stringCtx->subIndex = 0;
         return '\0';
     }
+
+    parser_context_t segmentCtx = {
+        .macroState = ctx->macroState,
+        .begin = segment.start,
+        .at = segment.start,
+        .end = segment.end,
+        .nestingLevel = ctx->nestingLevel,
+        .nestingBound = ctx->nestingLevel,
+    };
+
+    string_reader_context_t nested;
+    StrRead_InitContext(&segmentCtx, &nested, StrReadMode_Literal);
+
+    uint16_t target = stringCtx->subIndex;
+    for (uint16_t i = 0; i < target; i++) {
+        if (StrRead_ConsumeCharOfString(&segmentCtx, &nested) == '\0') {
+            // Already past the end of the value.
+            stringCtx->subIndex = 0;
+            return '\0';
+        }
+    }
+
+    char c = StrRead_ConsumeCharOfString(&segmentCtx, &nested);
+    stringCtx->subIndex = (c == '\0') ? 0 : (uint16_t)(target + 1);
+    return c;
 }
 
 static char StrRead_consumeExpressionChar(parser_context_t* ctx, string_reader_context_t* stringCtx)
@@ -263,17 +298,24 @@ static char StrRead_consumeExpressionChar(parser_context_t* ctx, string_reader_c
         UnconsumeWhite(ctx);
 
         switch (res.type) {
+            // The new path uses the fixed renderers (no one-past-end buffer
+            // read, minus sign kept for negative floats); the old path keeps
+            // its copies until it is deleted in phase 2.5.
             case MacroVariableType_Int:
-                c = consumeExpressionCharOfInt(&res, &stringCtx->subIndex);
+                c = StrRead_consumeExpressionCharOfInt(&res, &stringCtx->subIndex);
                 break;
             case MacroVariableType_Float:
-                c = consumeExpressionCharOfFloat(&res, &stringCtx->subIndex);
+                c = StrRead_consumeExpressionCharOfFloat(&res, &stringCtx->subIndex);
                 break;
             case MacroVariableType_Bool:
                 c = consumeExpressionCharOfBool(&res, &stringCtx->subIndex);
                 break;
             case MacroVariableType_String:
-                c = StrRead_consumeExpressionCharOfString(&res, &stringCtx->subIndex);
+                // A string variable's value is its raw source segment read
+                // through the string reader, so quotes, escapes and nested
+                // $-references are all handled by the same state machine that
+                // reads literals. See the comment on StrRead_ConsumeValueString.
+                c = StrRead_ConsumeValueString(ctx, stringCtx, &res);
                 break;
             case MacroVariableType_None:
                 c = '?';
@@ -370,6 +412,98 @@ static char consumeExpressionCharOfBool(const macro_variable_t* variable, uint16
     } else {
         return '0';
     }
+}
+
+// Fixed copies of the int/float renderers above, used by the new StrRead path
+// only (the old path keeps its copies until it is deleted in Phase 2.5).
+// Differences:
+// - No unconditional buffer[*idx + 1] read: the old versions read one byte
+//   past the end of the buffer when *idx == 0 (the character after the NUL
+//   terminator is indeterminate). The new versions check the current
+//   character against the terminator instead.
+// - consumeExpressionCharOfFloat keeps the minus sign of negative floats
+//   (the old version dropped it, printing e.g. -2.5 as 2.500).
+static char StrRead_consumeExpressionCharOfInt(const macro_variable_t* variable, uint16_t* idx)
+{
+    char buffer[20];
+    sprintf(buffer, "%" PRId32, variable->asInt);
+    char res = buffer[*idx];
+    if (res == '\0') {
+        // At or past the end: report the end once, then reset (no wrap-around).
+        *idx = 0;
+        return '\0';
+    }
+    if (buffer[*idx + 1] == '\0') {
+        *idx = 0;
+    } else {
+        (*idx)++;
+    }
+    return res;
+}
+
+static char StrRead_consumeExpressionCharOfFloat(const macro_variable_t* variable, uint16_t* idx)
+{
+    // printf in our library does not handle floats... so lets handle it manually
+    char buffer[20];
+    float value = variable->asFloat;
+
+    int index = 0;
+    if (value < 0) {
+        buffer[index++] = '-';
+        value = -value;
+    }
+
+    int integerPart = (int)value;
+    float fractionalPart = value - integerPart;
+    int8_t remainingPrecision = 3;
+    bool firstSignificantEncountered = false;
+
+    // Convert integer part to string
+    int digitsStart = index;
+    do {
+        buffer[index++] = '0' + integerPart % 10;
+        firstSignificantEncountered |= integerPart;
+        integerPart /= 10;
+        remainingPrecision -= firstSignificantEncountered ? 1 : 0;
+    } while (integerPart > 0);
+
+    // Reverse the integer part in the buffer (keeping any leading sign)
+    for (int i = digitsStart; i < digitsStart + (index - digitsStart) / 2; i++) {
+        char temp = buffer[i];
+        buffer[i] = buffer[index - (i - digitsStart) - 1];
+        buffer[index - (i - digitsStart) - 1] = temp;
+    }
+
+    // Add decimal point
+    buffer[index++] = '.';
+
+    remainingPrecision = MAX(1, remainingPrecision);
+
+    // Convert fractional part
+    while (remainingPrecision > 0) {
+        fractionalPart *= 10;
+        firstSignificantEncountered |= fractionalPart >= 1.0f;
+        int digit = (int)fractionalPart;
+        buffer[index++] = '0' + digit;
+        fractionalPart -= digit;
+        remainingPrecision -= firstSignificantEncountered ? 1 : 0;
+    }
+
+    // Null-terminate the string
+    buffer[index] = '\0';
+
+    char res = buffer[*idx];
+    if (res == '\0') {
+        // At or past the end: report the end once, then reset (no wrap-around).
+        *idx = 0;
+        return '\0';
+    }
+    if (buffer[*idx + 1] == '\0') {
+        *idx = 0;
+    } else {
+        (*idx)++;
+    }
+    return res;
 }
 
 // Beware, this has high complexity

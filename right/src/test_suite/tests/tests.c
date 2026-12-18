@@ -20,6 +20,7 @@ const test_module_t * const AllTestModules[] = {
     &TestModule_Sticky,
     &TestModule_Playtime,
     &TestModule_TapKeySeq,
+    &TestModule_StringInterpolation,
     // Statistical tests - have a known chance of false positives
     &TestModule_Transport,
     &TestModule_Link,

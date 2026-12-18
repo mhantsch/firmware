@@ -39,6 +39,7 @@ extern const test_module_t TestModule_TapKeySeq;
 extern const test_module_t TestModule_Fail;
 extern const test_module_t TestModule_Link;
 extern const test_module_t TestModule_MessengerFailure;
+extern const test_module_t TestModule_StringInterpolation;
 
 // Link test ids are the wire contract between the halves: the right half sends one in
 // MessengerCommand_StartTest and the left looks the test up by it. Keep them stable.

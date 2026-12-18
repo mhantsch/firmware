@@ -31,6 +31,10 @@ typedef enum {
     StringType_Verbatim,
 } string_type_t;
 
+// Position of a reader within the text it is reading. One of these is a
+// complete, independently-advancing reader: a caller that wants to read two
+// texts (e.g. compare two strings) simply holds two of them. The caller owns
+// the object and decides its lifetime; nothing here refers back to it.
 typedef struct {
     const char* at;
     uint16_t stringOffset;
