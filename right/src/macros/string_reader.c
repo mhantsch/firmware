@@ -22,6 +22,8 @@ static char consumeCharOfTemplate(parser_context_t* ctx, string_type_t stringTyp
 static char consumeExpressionChar(parser_context_t* ctx, string_type_t stringType, uint16_t* index);
 
 static char StrRead_consumeExpressionChar(parser_context_t* ctx, string_reader_context_t* stringCtx);
+static char StrRead_consumeExpressionCharOfInt(const macro_variable_t* variable, uint16_t* idx);
+static char StrRead_consumeExpressionCharOfFloat(const macro_variable_t* variable, uint16_t* idx);
 
 void StrRead_InitContext(parser_context_t* ctx, string_reader_context_t* stringCtx, string_reader_mode_t mode)
 {
@@ -291,14 +293,17 @@ char StrRead_ConsumeVariableString(parser_context_t* ctx, string_reader_context_
             if (val.type != MacroVariableType_String) {
                 // Non-string values render one character, like the old path:
                 // int/float/bool use their digit renderers, None yields '?'.
+                // The renderers are shared with the old path, so the fixes
+                // below are effective for the new path only; the old path's
+                // copies are left untouched (it is deleted in Phase 2.5).
                 uint16_t subIndex = 0;
                 char rc;
                 switch (val.type) {
                     case MacroVariableType_Int:
-                        rc = consumeExpressionCharOfInt(&val, &subIndex);
+                        rc = StrRead_consumeExpressionCharOfInt(&val, &subIndex);
                         break;
                     case MacroVariableType_Float:
-                        rc = consumeExpressionCharOfFloat(&val, &subIndex);
+                        rc = StrRead_consumeExpressionCharOfFloat(&val, &subIndex);
                         break;
                     case MacroVariableType_Bool:
                         rc = consumeExpressionCharOfBool(&val, &subIndex);
@@ -486,6 +491,98 @@ static char consumeExpressionCharOfBool(const macro_variable_t* variable, uint16
     } else {
         return '0';
     }
+}
+
+// Fixed copies of the int/float renderers above, used by the new StrRead path
+// only (the old path keeps its copies until it is deleted in Phase 2.5).
+// Differences:
+// - No unconditional buffer[*idx + 1] read: the old versions read one byte
+//   past the end of the buffer when *idx == 0 (the character after the NUL
+//   terminator is indeterminate). The new versions check the current
+//   character against the terminator instead.
+// - consumeExpressionCharOfFloat keeps the minus sign of negative floats
+//   (the old version dropped it, printing e.g. -2.5 as 2.500).
+static char StrRead_consumeExpressionCharOfInt(const macro_variable_t* variable, uint16_t* idx)
+{
+    char buffer[20];
+    sprintf(buffer, "%" PRId32, variable->asInt);
+    size_t len = strlen(buffer);
+    if (*idx >= len) {
+        *idx = 0;
+        return '\0';
+    }
+    char res = buffer[*idx];
+    if (*idx + 1 == len) {
+        *idx = 0;
+    } else {
+        (*idx)++;
+    }
+    return res;
+}
+
+static char StrRead_consumeExpressionCharOfFloat(const macro_variable_t* variable, uint16_t* idx)
+{
+    // printf in our library does not handle floats... so lets handle it manually
+    char buffer[20];
+    float value = variable->asFloat;
+
+    int index = 0;
+    if (value < 0) {
+        buffer[index++] = '-';
+        value = -value;
+    }
+
+    int integerPart = (int)value;
+    float fractionalPart = value - integerPart;
+    int8_t remainingPrecision = 3;
+    bool firstSignificantEncountered = false;
+
+    // Convert integer part to string
+    int digitsStart = index;
+    do {
+        buffer[index++] = '0' + integerPart % 10;
+        firstSignificantEncountered |= integerPart;
+        integerPart /= 10;
+        remainingPrecision -= firstSignificantEncountered ? 1 : 0;
+    } while (integerPart > 0);
+
+    // Reverse the integer part in the buffer (keeping any leading sign)
+    for (int i = digitsStart; i < digitsStart + (index - digitsStart) / 2; i++) {
+        char temp = buffer[i];
+        buffer[i] = buffer[index - (i - digitsStart) - 1];
+        buffer[index - (i - digitsStart) - 1] = temp;
+    }
+
+    // Add decimal point
+    buffer[index++] = '.';
+
+    remainingPrecision = MAX(1, remainingPrecision);
+
+    // Convert fractional part
+    while (remainingPrecision > 0) {
+        fractionalPart *= 10;
+        firstSignificantEncountered |= fractionalPart >= 1.0f;
+        int digit = (int)fractionalPart;
+        buffer[index++] = '0' + digit;
+        fractionalPart -= digit;
+        remainingPrecision -= firstSignificantEncountered ? 1 : 0;
+    }
+
+    // Null-terminate the string
+    buffer[index] = '\0';
+
+    size_t len = strlen(buffer);
+    if (*idx >= len) {
+        *idx = 0;
+        return '\0';
+    }
+    char res = buffer[*idx];
+    if (*idx + 1 == len) {
+        *idx = 0;
+    } else {
+        (*idx)++;
+    }
+    return res;
 }
 
 // Beware, this has high complexity
