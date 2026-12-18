@@ -12,6 +12,89 @@ string-reading machinery:
 Both families are **active code**. The migration is in progress: the new
 family has exactly one call site, everything else still uses the old one.
 
+> **Note for future agents/sessions:** this document is the persistent memory
+> for this migration. Before changing string-reader code, read it fully — it
+> records design decisions, corrections to earlier (wrong) assumptions, and
+> the testing constraints below. The two lessons that have already burned us
+> once each are: (1) "CI green" only proves compilation, never behavior — see
+> "Testing" below; (2) do not hand-roll a second string reader — the state
+> machine already exists, see "Correction: the first streaming-cursor attempt".
+
+## Testing — read this before relying on any "green" signal
+
+This section is normative for anyone (human or agent) continuing this
+migration.
+
+### How the test suite actually runs
+
+- The test suite (`right/src/test_suite/`) is **compiled into the firmware**
+  (unconditional `add_subdirectory(test_suite)` in `right/src/CMakeLists.txt`)
+  and runs **on the device**, invoked by the `testSuite` macro command
+  (`processTestSuiteCommand` -> `TestSuite_Run`, `macros/commands.c`).
+  Syntax: `testSuite` (all), `testSuite <Module>`,
+  `testSuite <Module>/<test>` (single test, verbose logging), `testSuite all`.
+  Results come back via the status buffer / macro output; `RunAll` returns a
+  failure count. Link tests (`Link`, `Transport`, `MessengerFailure`) need
+  both keyboard halves and are not meaningful on a single half.
+- **GitHub Actions CI does NOT run the tests.** `ci.yml` only builds the
+  firmware (`scripts/make-release.mjs`), uploads the tarball, and does
+  release steps on tags. A green CI run proves **compilation only** — with
+  `-Werror`, so type/signature/unused-function errors fail the build, but no
+  runtime behavior is verified.
+- There is **no host/native test target** in this repository; the
+  `#ifdef __ZEPHYR__` branches in `test_suite.c` are target-conditional
+  variants, not a host build.
+- Consequently, **tests must be executed on hardware** (flash the build, run
+  `testSuite` on the keyboard). An assistant session typically cannot do this:
+  sandbox environments here have no compiler and no hardware access. The user
+  flashes and runs the suite; treat their report as the only runtime signal.
+
+### The coverage lesson (already cost one wrong implementation)
+
+The first streaming-cursor attempt (Phase 1, commit `05b0a2dab`) was functionally
+wrong (it leaked quotes/backslashes from raw source segments) yet passed CI,
+because **nothing in the test suite reached the code path it changed**: every
+existing assertion went through `Macros_SerializeVar`, which still used the
+old family. Rule for every Phase 2 step:
+
+1. Identify which path the change touches (old `Macros_*` vs new `StrRead_*`).
+2. Ensure at least one test **directly drives that path** (call the function
+   under test, not an indirect consumer that happens to route elsewhere).
+3. Remember tests only execute on hardware — so "the suite is green" is a
+   claim that must be backed by an actual device run, not by CI.
+
+### Modules relevant to this migration
+
+- `StringInterpolation` (`test_string_interpolation.c`): old-path baseline
+  tests (chain interpolation, escapes + nested refs, setStatus, eq negative
+  control, unset arithmetic) plus `strread_*` tests that drive
+  `StrRead_ConsumeCharOfString` directly over a variable's raw source segment
+  (these reach `StrRead_ConsumeValueString` via the `$` case — a variable
+  whose source starts with `$` re-enters the parser).
+- `StringEqIndirect` (`test_string_eq_indirect.c`): documents the CURRENT
+  pre-migration equality behavior — `$a == $b` compares raw source text, so
+  indirection does NOT match; Phase 2 site 4 (`Macros_CompareStringRefs`)
+  must flip this test's expectation when it migrates.
+
+### Harness facts (verified against source, don't re-derive)
+
+- `TEST_SET_MACRO` stores text as an inline macro on key `u`; press/release +
+  delays drive it. `TEST_CALL(fn)` stores a `bool (*)(void)` **function
+  pointer** — checks need zero-argument wrappers, not call expressions.
+- `TEST_EXPECT__________` (exactly 10 underscores after `TEST_EXPECT`) matches
+  the NEXT captured report; mismatch fails immediately. A test with no
+  EXPECT actions completes when input is done (`IsDone`). Space in an EXPECT
+  string is the separator — use the keyword `space` for the space key.
+- Macro variables are NOT reset between tests (`startTest` only stops macros
+  and resets config/layers/postponer); use unique variable names per test.
+  The status buffer is not reset either — `setStatus` tests must start with
+  `clearStatus`.
+- `write` output is not deterministic at the report level: `Macros_DispatchText`
+  batches up to 3 scancodes and accumulates reports across cycles, so per-char
+  EXPECT lists are unreliable. Verify interpolation via variable reads
+  (`Macros_SerializeVar`), keep `write` as a smoke test only; the exact report
+  sequence is a hardware-observation item.
+
 ## Why the migration exists
 
 The old string-variable indexing (`consumeExpressionCharOfString` /
@@ -429,7 +512,43 @@ too (Category B). The shortcut path is a deliberate raw-segment exception
 Ordering principle: rewrite internals → migrate incrementally with test
 coverage → add the new feature. Test infrastructure: `right/src/test_suite/`
 (incl. `test_macros.c`, `test_parser_benevolence.c`) plus the `test()` harness
-in `vars.c`.
+in `vars.c`. See "Testing" above for how tests are actually executed (device
+only; CI is compile-only).
+
+### Progress log (append entries; keep old ones)
+
+- **Phase 0 — done.** `TestModule_StringInterpolation` (5 old-path baseline
+  tests) + `TestModule_StringEqIndirect`. Registered in `tests.h`, `tests.c`,
+  `CMakeLists.txt`. Commits `005db03fa`, `80a2404f0` (TEST_CALL pointer /
+  underscore fixes).
+- **Phase 1 — code done, hardware verification pending.** Streaming cursor
+  replaced by `StrRead_ConsumeValueString` (reuse of the existing reader over
+  the variable's raw segment); fixed int/float renderers
+  (`StrRead_consumeExpressionCharOfInt/Float`) wired into the new path's type
+  switch. Commits `05b0a2dab`, `7a0e7f89b`, `ade5572fb` (refactor: cursor
+  state removed from the reader struct, `vars.h` dropped from
+  `string_reader.h`), `4f5415bd4` (wire fixed renderers back in). CI green on
+  `4f5415bd4` (compile-only). **Not yet run on hardware — do this before
+  Phase 2.**
+- **Phase 2 — not started.** First site: `setStatusStringInterpolated`.
+
+### Workflow constraints (how work gets shipped here)
+
+- The assistant works in a sandbox with **no compiler and no hardware**; the
+  user builds/tests via GitHub Actions + device runs.
+- The assistant **does not push**. The user pushes `string-reader-migration`;
+  the open PR (#35 against `master`) rebuilds automatically on every push,
+  and the user reports CI results back.
+- Branch `string-reader-migration` does not match `ci.yml` push triggers
+  (`master*`/`staging*`); it builds only through the PR trigger. Do not
+  suggest renaming branches or pushing as workarounds.
+- Commits use the trailer
+  `Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>`.
+- Sandbox quirks observed: `grep` with Windows backslash paths sometimes
+  fails ("invalid hexadecimal digit") — use forward slashes; the `create`
+  tool cannot overwrite existing files (delete first); PowerShell
+  `Get-Content -Raw` + `Set-Content` rewrites files as CRLF (git normalizes,
+  but prefer targeted `edit` calls to keep diffs clean).
 
 ### Phase 0 — Baseline characterization tests (before touching code)
 
